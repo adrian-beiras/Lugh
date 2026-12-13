@@ -209,7 +209,8 @@ impl eframe::App for App {
         }
     }
 
-    fn on_exit(&mut self) {
+    // Con OpenGL activado en eframe, `on_exit` recibe además su contexto (no lo usamos).
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if self.dirty_since.is_some() || self.save_error.is_some() {
             let _ = model::save(&self.data);
         }
@@ -404,7 +405,8 @@ impl DebugShot {
 }
 
 fn main() -> eframe::Result {
-    let options = eframe::NativeOptions {
+    // `mut` para poder cambiar abajo qué tarjeta gráfica se pide.
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Lugh")
             .with_app_id("lugh")
@@ -413,5 +415,38 @@ fn main() -> eframe::Result {
             .with_icon(window_icon()),
         ..Default::default()
     };
+    // Por defecto se pide la gráfica más potente. En un portátil con gráfica
+    // integrada y dedicada eso despierta la dedicada, y tarda varios segundos.
+    // Lugh es una app sencilla, así que pedimos la de bajo consumo (la integrada).
+    // (Solo cuenta si se usa wgpu, que ahora es el plan B: ver abajo.)
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        setup.power_preference = eframe::wgpu::PowerPreference::LowPower;
+    }
+
+    // Primero probamos OpenGL ("glow"). Arranca bastante más rápido que wgpu y,
+    // en portátiles con dos gráficas, usa la integrada sin despertar la dedicada
+    // (wgpu la despierta igualmente para preguntarle qué sabe hacer).
+    let app_abierta = std::cell::Cell::new(false);
+    options.renderer = eframe::Renderer::Glow;
+    // `catch_unwind` porque, si no encuentra un modo OpenGL válido, eframe a veces
+    // no devuelve un error sino que "revienta" (panic). Así lo atrapamos igual.
+    let resultado = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        eframe::run_native(
+            "Lugh",
+            options.clone(),
+            Box::new(|cc| {
+                app_abierta.set(true);
+                Ok(Box::new(App::new(cc)))
+            }),
+        )
+    }));
+    // Si OpenGL falla antes de abrir la app (driver raro, máquina virtual...),
+    // lo intentamos con wgpu, que es como funcionaba antes. Si la app ya se
+    // había abierto, no se reintenta: se devuelve lo que pasó tal cual.
+    let fallo_antes_de_abrir = !app_abierta.get() && !matches!(resultado, Ok(Ok(())));
+    if !fallo_antes_de_abrir {
+        return resultado.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+    options.renderer = eframe::Renderer::Wgpu;
     eframe::run_native("Lugh", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
