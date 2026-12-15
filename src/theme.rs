@@ -40,6 +40,34 @@ pub fn subject_color(subject: &str) -> Color32 {
     NODE_COLORS[h as usize % NODE_COLORS.len()]
 }
 
+/// Colores de las asignaturas sin repetir mientras haya colores libres. Cada una
+/// intenta quedarse con su color "de hash"; si ya está cogido, toma el siguiente libre.
+/// Se reparte en orden de aparición, así que las asignaturas antiguas no cambian de color.
+pub struct SubjectColors(Vec<(String, Color32)>);
+
+impl SubjectColors {
+    pub fn new(subjects_by_age: &[String]) -> Self {
+        let n = NODE_COLORS.len();
+        let mut used = vec![false; n];
+        let mut out = Vec::new();
+        for s in subjects_by_age {
+            let pref = NODE_COLORS.iter().position(|c| *c == subject_color(s)).unwrap_or(0);
+            let idx = (0..n).map(|k| (pref + k) % n).find(|i| !used[*i]).unwrap_or(pref);
+            used[idx] = true;
+            if used.iter().all(|u| *u) {
+                used = vec![false; n]; // más asignaturas que colores: se vuelve a empezar
+            }
+            out.push((s.to_lowercase(), NODE_COLORS[idx]));
+        }
+        SubjectColors(out)
+    }
+
+    pub fn get(&self, subject: &str) -> Color32 {
+        let key = subject.trim().to_lowercase();
+        self.0.iter().find(|(s, _)| *s == key).map(|(_, c)| *c).unwrap_or_else(|| subject_color(subject))
+    }
+}
+
 pub fn bold() -> FontFamily {
     FontFamily::Name("bold".into())
 }
@@ -136,6 +164,23 @@ pub fn apply(ctx: &egui::Context) {
         s.spacing.menu_margin = Margin::same(8);
         s.interaction.selectable_labels = false;
     });
+}
+
+/// Recorta `text` con "…" para que quepa en `max_w`. Va quitando caracteres del
+/// texto original (no del ya recortado), así que siempre termina.
+pub fn truncate(p: &egui::Painter, text: &str, font: FontId, max_w: f32) -> String {
+    let fits = |s: &str| p.layout_no_wrap(s.to_string(), font.clone(), TEXT).size().x <= max_w;
+    if fits(text) {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    for n in (1..chars.len()).rev() {
+        let s = format!("{}…", chars[..n].iter().collect::<String>().trim_end());
+        if fits(&s) {
+            return s;
+        }
+    }
+    "…".to_string()
 }
 
 /// Botón principal (rojo con texto blanco).

@@ -91,8 +91,15 @@ pub fn show(ui: &mut egui::Ui, data: &mut Data, st: &mut TodoUi) -> bool {
     let mut changed = false;
     let today = dates::today();
     let subjects = data.subjects();
+    let colors = theme::SubjectColors::new(&data.subjects_by_age());
+    // Los filtros solo enseñan asignaturas que tienen tareas (el desplegable, todas).
+    let todo_subjects: Vec<String> = subjects
+        .iter()
+        .filter(|s| data.todos.iter().any(|t| t.subject.trim().eq_ignore_ascii_case(s)))
+        .cloned()
+        .collect();
     if let Some(f) = &st.subject_filter {
-        if !subjects.iter().any(|s| s.eq_ignore_ascii_case(f)) {
+        if !todo_subjects.iter().any(|s| s.eq_ignore_ascii_case(f)) {
             st.subject_filter = None;
         }
     }
@@ -142,7 +149,7 @@ pub fn show(ui: &mut egui::Ui, data: &mut Data, st: &mut TodoUi) -> bool {
                 st.filter = f;
             }
         }
-        if !subjects.is_empty() {
+        if !todo_subjects.is_empty() {
             ui.add_space(6.0);
             let (r, _) = ui.allocate_exact_size(egui::vec2(1.0, 20.0), Sense::hover());
             ui.painter().rect_filled(r, 0, theme::BORDER_STRONG);
@@ -150,9 +157,9 @@ pub fn show(ui: &mut egui::Ui, data: &mut Data, st: &mut TodoUi) -> bool {
             if theme::chip(ui, st.subject_filter.is_none(), "Todas las asignaturas", None).clicked() {
                 st.subject_filter = None;
             }
-            for s in &subjects {
+            for s in &todo_subjects {
                 let sel = st.subject_filter.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(s));
-                if theme::chip(ui, sel, s, Some(theme::subject_color(s))).clicked() {
+                if theme::chip(ui, sel, s, Some(colors.get(s))).clicked() {
                     st.subject_filter = if sel { None } else { Some(s.clone()) };
                 }
             }
@@ -215,7 +222,7 @@ pub fn show(ui: &mut egui::Ui, data: &mut Data, st: &mut TodoUi) -> bool {
                 last = Some(*bucket);
             }
             let t = &data.todos[*idx];
-            if let Some(a) = todo_row(ui, t, today, &mut st.editing, &subjects) {
+            if let Some(a) = todo_row(ui, t, today, &mut st.editing, &subjects, &colors) {
                 action = Some(a);
             }
         }
@@ -256,11 +263,11 @@ enum Action {
     ClearDone,
 }
 
-fn plural(n: usize, word: &str) -> String {
+pub(crate) fn plural(n: usize, word: &str) -> String {
     if n == 1 { format!("1 {word}") } else { format!("{n} {word}s") }
 }
 
-fn capitalize(s: &str) -> String {
+pub(crate) fn capitalize(s: &str) -> String {
     let mut c = s.chars();
     match c.next() {
         Some(f) => f.to_uppercase().chain(c).collect(),
@@ -269,7 +276,7 @@ fn capitalize(s: &str) -> String {
 }
 
 /// Si la asignatura escrita ya existe con otras mayúsculas, se usa la existente.
-fn canonical_subject(subjects: &[String], s: &str) -> String {
+pub(crate) fn canonical_subject(subjects: &[String], s: &str) -> String {
     let s = s.trim();
     subjects
         .iter()
@@ -278,7 +285,7 @@ fn canonical_subject(subjects: &[String], s: &str) -> String {
         .unwrap_or_else(|| s.to_string())
 }
 
-fn card() -> Frame {
+pub(crate) fn card() -> Frame {
     Frame::new()
         .fill(theme::PAPER)
         .stroke(Stroke::new(1.0, theme::BORDER))
@@ -331,7 +338,7 @@ fn add_form(ui: &mut egui::Ui, data: &mut Data, st: &mut TodoUi, subjects: &[Str
 }
 
 /// Campo de asignatura con un desplegable de las ya usadas.
-fn subject_input(ui: &mut egui::Ui, id_salt: &str, value: &mut String, subjects: &[String]) {
+pub(crate) fn subject_input(ui: &mut egui::Ui, id_salt: &str, value: &mut String, subjects: &[String]) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         ui.add(
@@ -378,7 +385,7 @@ fn group_header(ui: &mut egui::Ui, b: Bucket, n: usize, action: &mut Option<Acti
     ui.add_space(2.0);
 }
 
-fn pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32, dot: Option<Color32>) {
+pub(crate) fn pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32, dot: Option<Color32>) {
     let galley = ui.painter().layout_no_wrap(text.to_string(), theme::font(12.5), fg);
     let dot_w = if dot.is_some() { 12.0 } else { 0.0 };
     let (r, _) = ui.allocate_exact_size(egui::vec2(galley.size().x + 16.0 + dot_w, 22.0), Sense::hover());
@@ -411,7 +418,7 @@ fn checkbox(ui: &mut egui::Ui, done: bool) -> egui::Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn icon_button(ui: &mut egui::Ui, icon: &str, tip: &str, hover_color: Color32) -> egui::Response {
+pub(crate) fn icon_button(ui: &mut egui::Ui, icon: &str, tip: &str, hover_color: Color32) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), Sense::click());
     let p = ui.painter();
     if resp.hovered() {
@@ -428,6 +435,7 @@ fn todo_row(
     today: NaiveDate,
     editing: &mut Option<Editing>,
     subjects: &[String],
+    colors: &theme::SubjectColors,
 ) -> Option<Action> {
     let mut action = None;
     let is_editing = editing.as_ref().is_some_and(|e| e.id == t.id);
@@ -492,7 +500,7 @@ fn todo_row(
                     pill(ui, &dates::short_label(d), fg, bg, None);
                 }
                 if !t.subject.trim().is_empty() {
-                    pill(ui, t.subject.trim(), theme::TEXT, theme::SUBTLE, Some(theme::subject_color(&t.subject)));
+                    pill(ui, t.subject.trim(), theme::TEXT, theme::SUBTLE, Some(colors.get(&t.subject)));
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let mut text = RichText::new(&t.text).size(15.5);

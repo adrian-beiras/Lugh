@@ -14,7 +14,32 @@ pub struct Data {
     pub maps: Vec<MindMap>,
     /// Mapa abierto en la vista de mapas.
     pub active_map: Option<u64>,
+    /// Sesiones de estudio registradas (para las estadísticas).
+    pub sessions: Vec<Session>,
+    /// Ajustes de la pestaña Temporizador (los relojes en marcha no se guardan).
+    pub timer: TimerPrefs,
     next_id: u64,
+}
+
+/// Últimos tiempos usados y tiempos personalizados guardados del temporizador.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
+pub struct TimerPrefs {
+    /// Duración de la cuenta atrás, en segundos.
+    pub countdown_secs: u32,
+    /// Pomodoro: minutos de estudio y de descanso.
+    pub work_min: u32,
+    pub break_min: u32,
+    /// Cuentas atrás guardadas por el usuario (segundos).
+    pub presets: Vec<u32>,
+    /// Pomodoros guardados por el usuario: [estudio, descanso] en minutos.
+    pub pomodoro_presets: Vec<[u32; 2]>,
+}
+
+impl Default for TimerPrefs {
+    fn default() -> Self {
+        TimerPrefs { countdown_secs: 10 * 60, work_min: 25, break_min: 10, presets: Vec::new(), pomodoro_presets: Vec::new() }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -43,6 +68,9 @@ pub struct MindMap {
     pub pan: [f32; 2],
     #[serde(default = "one")]
     pub zoom: f32,
+    /// Notas sueltas (texto largo, sin conectar al árbol).
+    #[serde(default)]
+    pub notes: Vec<Note>,
 }
 
 fn one() -> f32 {
@@ -62,15 +90,79 @@ pub struct Node {
     pub color: Option<usize>,
 }
 
+/// Una sesión de estudio: cuánto tiempo, de qué asignatura y de qué tipo.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Session {
+    pub id: u64,
+    pub date: NaiveDate,
+    pub subject: String,
+    pub minutes: u32,
+    #[serde(default)]
+    pub kind: SessionKind,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionKind {
+    #[default]
+    Teoria,
+    Ejercicios,
+    Simulacro,
+}
+
+impl SessionKind {
+    pub const ALL: [SessionKind; 3] = [SessionKind::Teoria, SessionKind::Ejercicios, SessionKind::Simulacro];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SessionKind::Teoria => "Teoría",
+            SessionKind::Ejercicios => "Ejercicios",
+            SessionKind::Simulacro => "Simulacro de examen",
+        }
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            SessionKind::Teoria => "Teoría",
+            SessionKind::Ejercicios => "Ejercicios",
+            SessionKind::Simulacro => "Simulacro",
+        }
+    }
+}
+
+/// Nota suelta de un mapa: una tarjeta de texto largo que no cuelga de ningún nodo.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Note {
+    pub id: u64,
+    pub text: String,
+    /// Posición de la esquina **superior izquierda** en coordenadas del mundo
+    /// (la nota crece hacia abajo al escribir).
+    pub x: f32,
+    pub y: f32,
+    /// Ancho en coordenadas del mundo; el alto depende del texto.
+    #[serde(default = "note_width")]
+    pub w: f32,
+}
+
+pub const NOTE_WIDTH: f32 = 280.0;
+
+fn note_width() -> f32 {
+    NOTE_WIDTH
+}
+
 impl Data {
     pub fn new_id(&mut self) -> u64 {
         // Por si el archivo se editó a mano: nunca reutilizar un id existente.
         if self.next_id == 0 {
-            let max_todo = self.todos.iter().map(|t| t.id).max().unwrap_or(0);
+            let max_todo = self.todos.iter().map(|t| t.id).chain(self.sessions.iter().map(|s| s.id)).max().unwrap_or(0);
             let max_node = self
                 .maps
                 .iter()
-                .flat_map(|m| std::iter::once(m.id).chain(m.nodes.iter().map(|n| n.id)))
+                .flat_map(|m| {
+                    std::iter::once(m.id)
+                        .chain(m.nodes.iter().map(|n| n.id))
+                        .chain(m.notes.iter().map(|n| n.id))
+                })
                 .max()
                 .unwrap_or(0);
             self.next_id = max_todo.max(max_node);
@@ -79,17 +171,31 @@ impl Data {
         self.next_id
     }
 
-    /// Asignaturas usadas, sin repetir y ordenadas alfabéticamente.
+    /// Asignaturas usadas (en tareas y sesiones), sin repetir y ordenadas alfabéticamente.
     pub fn subjects(&self) -> Vec<String> {
-        let mut s: Vec<String> = self
+        let mut s = self.subjects_by_age();
+        s.sort_by_key(|a| a.to_lowercase());
+        s
+    }
+
+    /// Asignaturas sin repetir, en el orden en que aparecieron por primera vez.
+    /// Sirve para dar colores estables: una asignatura nueva no cambia los de las demás.
+    pub fn subjects_by_age(&self) -> Vec<String> {
+        let mut items: Vec<(u64, &str)> = self
             .todos
             .iter()
-            .map(|t| t.subject.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .map(|t| (t.id, t.subject.as_str()))
+            .chain(self.sessions.iter().map(|s| (s.id, s.subject.as_str())))
             .collect();
-        s.sort_by_key(|a| a.to_lowercase());
-        s.dedup_by(|a, b| a.to_lowercase() == b.to_lowercase());
-        s
+        items.sort_by_key(|(id, _)| *id);
+        let mut out: Vec<String> = Vec::new();
+        for (_, s) in items {
+            let s = s.trim();
+            if !s.is_empty() && !out.iter().any(|o| o.to_lowercase() == s.to_lowercase()) {
+                out.push(s.to_string());
+            }
+        }
+        out
     }
 
     pub fn map(&self, id: u64) -> Option<&MindMap> {
@@ -116,6 +222,7 @@ impl Data {
             }],
             pan: [0.0, 0.0],
             zoom: 1.0,
+            notes: Vec::new(),
         });
         (map_id, root_id)
     }
@@ -137,6 +244,14 @@ impl MindMap {
 
     pub fn node_mut(&mut self, id: u64) -> Option<&mut Node> {
         self.nodes.iter_mut().find(|n| n.id == id)
+    }
+
+    pub fn note(&self, id: u64) -> Option<&Note> {
+        self.notes.iter().find(|n| n.id == id)
+    }
+
+    pub fn note_mut(&mut self, id: u64) -> Option<&mut Note> {
+        self.notes.iter_mut().find(|n| n.id == id)
     }
 
     pub fn children(&self, id: u64) -> impl Iterator<Item = &Node> {

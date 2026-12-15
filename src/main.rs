@@ -5,7 +5,9 @@ mod dates;
 mod logo;
 mod mindmap;
 mod model;
+mod stats;
 mod theme;
+mod timer;
 mod todos;
 
 use eframe::egui::{
@@ -18,7 +20,9 @@ use std::time::{Duration, Instant};
 #[derive(PartialEq, Clone, Copy)]
 enum View {
     Todos,
+    Stats,
     Maps,
+    Timer,
 }
 
 struct App {
@@ -26,6 +30,8 @@ struct App {
     view: View,
     todo_ui: todos::TodoUi,
     map_ui: mindmap::MapUi,
+    stats_ui: stats::StatsUi,
+    timer_ui: timer::TimerUi,
     /// Desde cuándo hay cambios sin guardar.
     dirty_since: Option<Instant>,
     save_error: Option<String>,
@@ -46,6 +52,8 @@ impl App {
             view,
             todo_ui: Default::default(),
             map_ui: Default::default(),
+            stats_ui: Default::default(),
+            timer_ui: Default::default(),
             dirty_since: None,
             save_error: None,
             logo: cc.egui_ctx.load_texture(
@@ -94,35 +102,51 @@ impl App {
         }
         if nav_item(ui, NavIcon::Maps, "Mapas mentales", None, self.view == View::Maps).clicked() {
             self.view = View::Maps;
+            // Sin mapa abierto, se abre el primero en vez de la pantalla vacía.
+            if self.data.active_map.is_none_or(|id| self.data.map(id).is_none()) {
+                self.data.active_map = self.data.maps.first().map(|m| m.id);
+            }
         }
 
-        // Lista de mapas
-        ui.add_space(4.0);
-        let bottom_h = 36.0;
-        let list_h = (ui.available_height() - bottom_h).max(60.0);
-        egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
-            let mut open = None;
-            for m in &self.data.maps {
-                let active = self.view == View::Maps && self.data.active_map == Some(m.id);
-                if sub_item(ui, m.title(), active).clicked() {
-                    open = Some(m.id);
+        // Lista de mapas, justo debajo de "Mapas mentales": solo se ve dentro de esa pestaña.
+        if self.view == View::Maps {
+            ui.add_space(4.0);
+            // Deja sitio para las dos pestañas de debajo y el estado del guardado.
+            let below_h = 2.0 * 48.0 + 40.0;
+            let list_h = (ui.available_height() - below_h).max(60.0);
+            egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+                let mut open = None;
+                for m in &self.data.maps {
+                    let active = self.data.active_map == Some(m.id);
+                    if sub_item(ui, m.title(), active).clicked() {
+                        open = Some(m.id);
+                    }
                 }
-            }
-            if let Some(id) = open {
-                self.data.active_map = Some(id);
-                self.view = View::Maps;
-                changed = true;
-            }
-            let add = egui::Button::new(RichText::new("+  Nuevo mapa").color(theme::MUTED).size(13.5)).frame(false);
-            ui.horizontal(|ui| {
-                ui.add_space(34.0);
-                if ui.add(add).clicked() {
-                    mindmap::new_map(&mut self.data, &mut self.map_ui);
+                if let Some(id) = open {
+                    self.data.active_map = Some(id);
                     self.view = View::Maps;
                     changed = true;
                 }
+                let add = egui::Button::new(RichText::new("+  Nuevo mapa").color(theme::MUTED).size(13.5)).frame(false);
+                ui.horizontal(|ui| {
+                    ui.add_space(34.0);
+                    if ui.add(add).clicked() {
+                        mindmap::new_map(&mut self.data, &mut self.map_ui);
+                        self.view = View::Maps;
+                        changed = true;
+                    }
+                });
             });
-        });
+            ui.add_space(4.0);
+        }
+
+        if nav_item(ui, NavIcon::Stats, "Estadísticas", None, self.view == View::Stats).clicked() {
+            self.view = View::Stats;
+        }
+        // Con un reloj en marcha, el contador se ve desde cualquier pestaña.
+        if nav_item(ui, NavIcon::Timer, "Temporizador", self.timer_ui.badge(), self.view == View::Timer).clicked() {
+            self.view = View::Timer;
+        }
 
         // Estado del guardado, abajo del todo
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
@@ -168,6 +192,8 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let mut changed = false;
+        // Antes de la barra lateral, para que su contador ya vea el final de la cuenta atrás.
+        self.timer_ui.tick();
 
         Panel::left("navegacion")
             .exact_size(236.0)
@@ -182,17 +208,24 @@ impl eframe::App for App {
 
         let margin = match self.view {
             View::Todos => Margin { left: 32, right: 32, top: 24, bottom: 0 },
+            // La página entera hace scroll: la barra va pegada al borde.
+            View::Stats | View::Timer => Margin { left: 32, right: 8, top: 24, bottom: 0 },
             View::Maps => Margin::ZERO,
         };
         CentralPanel::default()
             .frame(Frame::new().fill(theme::BG).inner_margin(margin))
             .show(ui, |ui| match self.view {
                 View::Todos => changed |= todos::show(ui, &mut self.data, &mut self.todo_ui),
+                View::Stats => changed |= stats::show(ui, &mut self.data, &mut self.stats_ui),
                 View::Maps => changed |= mindmap::show(ui, &mut self.data, &mut self.map_ui),
+                View::Timer => changed |= timer::show(ui, &mut self.data, &mut self.timer_ui),
             });
 
         if self.view != View::Maps {
             self.map_ui.tab_pressed = false;
+        }
+        if let Some(d) = self.timer_ui.repaint_after(self.view == View::Timer) {
+            ui.ctx().request_repaint_after(d);
         }
         #[cfg(debug_assertions)]
         self.debug.tick(ui.ctx(), &mut self.view);
@@ -226,7 +259,9 @@ impl eframe::App for App {
 
 enum NavIcon {
     Tasks,
+    Stats,
     Maps,
+    Timer,
 }
 
 fn nav_item(ui: &mut egui::Ui, icon: NavIcon, label: &str, badge: Option<(String, bool)>, selected: bool) -> egui::Response {
@@ -249,12 +284,28 @@ fn nav_item(ui: &mut egui::Ui, icon: NavIcon, label: &str, badge: Option<(String
             p.line_segment([ic + vec2(-3.5, 0.0), ic + vec2(-0.8, 3.0)], s);
             p.line_segment([ic + vec2(-0.8, 3.0), ic + vec2(4.0, -3.5)], s);
         }
+        NavIcon::Stats => {
+            // Tres barras sobre una base.
+            for (dx, h) in [(-5.0, 7.0), (0.0, 13.0), (5.0, 10.0)] {
+                let bar = egui::Rect::from_min_max(pos2(ic.x + dx - 1.7, ic.y + 6.5 - h), pos2(ic.x + dx + 1.7, ic.y + 6.5));
+                p.rect_filled(bar, CornerRadius::same(1), color);
+            }
+        }
         NavIcon::Maps => {
             p.line_segment([ic + vec2(-4.0, 0.0), ic + vec2(5.0, -5.0)], s);
             p.line_segment([ic + vec2(-4.0, 0.0), ic + vec2(5.0, 5.0)], s);
             p.circle_filled(ic + vec2(-4.5, 0.0), 3.5, color);
             p.circle_filled(ic + vec2(5.5, -5.5), 2.5, color);
             p.circle_filled(ic + vec2(5.5, 5.5), 2.5, color);
+        }
+        NavIcon::Timer => {
+            // Cronómetro: esfera, botón de arriba y aguja.
+            let c = ic + vec2(0.0, 1.0);
+            p.circle_stroke(c, 6.5, s);
+            p.line_segment([c + vec2(0.0, -6.5), c + vec2(0.0, -8.5)], s);
+            p.line_segment([c + vec2(-2.2, -8.8), c + vec2(2.2, -8.8)], s);
+            p.line_segment([c, c + vec2(0.0, -3.8)], s);
+            p.line_segment([c, c + vec2(2.8, 1.6)], s);
         }
     }
     let font = if selected { theme::font_bold(15.0) } else { theme::font(15.0) };
@@ -280,16 +331,8 @@ fn sub_item(ui: &mut egui::Ui, title: &str, active: bool) -> egui::Response {
     let color = if active { theme::RED } else { theme::TEXT };
     p.circle_filled(pos2(r.left() + 40.0, r.center().y), 2.5, if active { theme::RED } else { theme::BORDER_STRONG });
     // Recorta títulos largos con "…"
-    let max_w = r.width() - 60.0;
-    let mut shown = title.to_string();
     let font = theme::font(14.0);
-    while p.layout_no_wrap(shown.clone(), font.clone(), color).size().x > max_w && shown.chars().count() > 1 {
-        shown.pop();
-        shown = format!("{}…", shown.trim_end_matches('…').trim_end());
-        if shown.chars().count() <= 2 {
-            break;
-        }
-    }
+    let shown = theme::truncate(p, title, font.clone(), r.width() - 60.0);
     p.text(pos2(r.left() + 50.0, r.center().y), Align2::LEFT_CENTER, shown, font, color);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -301,7 +344,7 @@ fn window_icon() -> egui::IconData {
     egui::IconData { rgba: logo::rgba(64), width: 64, height: 64 }
 }
 
-/// Solo en debug: `LUGH_SCREENSHOT=ruta.ppm [LUGH_VIEW=maps]` guarda una
+/// Solo en debug: `LUGH_SCREENSHOT=ruta.ppm [LUGH_VIEW=maps|stats]` guarda una
 /// captura de la ventana y cierra la app (para revisar el aspecto sin clicar).
 /// `LUGH_EVENTS` simula entrada antes de la captura, separada por `;`:
 /// `click:x,y`, `dclick:x,y`, `drag:x1,y1,x2,y2`, `key:Tab`, `text:Hola`.
@@ -384,8 +427,13 @@ impl DebugShot {
     fn tick(&mut self, ctx: &egui::Context, view: &mut View) {
         let Some(path) = self.path.clone() else { return };
         self.frames += 1;
-        if self.frames == 1 && std::env::var("LUGH_VIEW").as_deref() == Ok("maps") {
-            *view = View::Maps;
+        if self.frames == 1 {
+            match std::env::var("LUGH_VIEW").as_deref() {
+                Ok("maps") => *view = View::Maps,
+                Ok("stats") => *view = View::Stats,
+                Ok("timer") => *view = View::Timer,
+                _ => {}
+            }
         }
         if self.frames == self.shot_at {
             let c = ctx.clone();
@@ -415,6 +463,14 @@ fn main() -> eframe::Result {
             .with_icon(window_icon()),
         ..Default::default()
     };
+    // Solo en debug: `LUGH_SIZE=1200x2000` abre una ventana más grande, para capturar páginas largas.
+    #[cfg(debug_assertions)]
+    if let Some((w, h)) = std::env::var("LUGH_SIZE").ok().and_then(|s| {
+        let (w, h) = s.split_once('x')?;
+        Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?))
+    }) {
+        options.viewport = options.viewport.with_inner_size([w, h]);
+    }
     // Por defecto se pide la gráfica más potente. En un portátil con gráfica
     // integrada y dedicada eso despierta la dedicada, y tarda varios segundos.
     // Lugh es una app sencilla, así que pedimos la de bajo consumo (la integrada).

@@ -4,12 +4,16 @@
 //! Atajos: Tab = hijo, Intro = hermano, F2/doble clic = editar, Supr = borrar
 //! rama, flechas = moverse por el árbol, Ctrl+Z / Ctrl+Y = deshacer / rehacer.
 //! Un nodo nuevo que se deja vacío se descarta.
+//!
+//! Notas sueltas: tarjetas de texto largo que no cuelgan de ningún nodo. Se crean
+//! con "+ Nota", con doble clic en el fondo o con clic derecho en el fondo. En la
+//! nota, Intro hace salto de línea; Esc, Ctrl+Intro o clic fuera terminan.
 
-use crate::model::{Data, MindMap, Node};
+use crate::model::{Data, MindMap, NOTE_WIDTH, Node, Note};
 use crate::theme;
 use eframe::egui::{
     self, epaint::CubicBezierShape, Align, Align2, Color32, Frame, Id, Key, Layout,
-    Margin, Modifiers, PointerButton, Rect, RichText, Sense, Stroke, StrokeKind,
+    Margin, Modifiers, PointerButton, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
     TextEdit, Vec2, pos2, vec2,
 };
 use std::collections::HashMap;
@@ -18,13 +22,17 @@ const MIN_ZOOM: f32 = 0.25;
 const MAX_ZOOM: f32 = 3.0;
 const WRAP: f32 = 240.0;
 const UNDO_LIMIT: usize = 100;
+const NOTE_MIN_W: f32 = 160.0;
+const NOTE_MAX_W: f32 = 900.0;
+const NOTE_FONT: f32 = 14.0;
+const NOTE_PAD: Vec2 = vec2(16.0, 12.0);
 
 #[derive(Default)]
 pub struct MapUi {
     selected: Option<u64>,
     editing: Option<EditState>,
-    undo: Vec<Vec<Node>>,
-    redo: Vec<Vec<Node>>,
+    undo: Vec<Snap>,
+    redo: Vec<Snap>,
     /// Mapa al que pertenecen la selección y el historial.
     current: Option<u64>,
     /// Tab llega aquí desde `App::raw_input_hook` (egui lo usaría para mover el foco).
@@ -33,13 +41,40 @@ pub struct MapUi {
     fit_request: bool,
     /// Nodo que hay que traer a la vista (recién creado o elegido con el teclado).
     reveal: Option<u64>,
+    /// Botón "+ Nota": se crea en el centro de la vista cuando se conoce el lienzo.
+    new_note: bool,
+    /// Dónde se abrió el menú del fondo (coordenadas del mundo).
+    menu_pos: Option<Pos2>,
 }
 
+/// Lo que se edita en línea: un nodo o una nota (los ids no se repiten entre ambos).
 struct EditState {
     id: u64,
     original: String,
     is_new: bool,
     focus: bool,
+    note: bool,
+}
+
+/// Instantánea para deshacer/rehacer.
+#[derive(Clone)]
+struct Snap {
+    nodes: Vec<Node>,
+    notes: Vec<Note>,
+}
+
+impl Snap {
+    fn of(map: &MindMap) -> Self {
+        Snap { nodes: map.nodes.clone(), notes: map.notes.clone() }
+    }
+
+    /// Pone la instantánea en el mapa y devuelve lo que había.
+    fn swap_into(self, map: &mut MindMap) -> Snap {
+        Snap {
+            nodes: std::mem::replace(&mut map.nodes, self.nodes),
+            notes: std::mem::replace(&mut map.notes, self.notes),
+        }
+    }
 }
 
 /// Lo que ocurre durante el frame; se aplica después de dibujar.
@@ -53,6 +88,10 @@ enum Ev {
     AddSibling(u64),
     Delete(u64),
     Color(u64, Option<usize>),
+    /// Nota nueva con su esquina superior izquierda aquí (coordenadas del mundo).
+    AddNote(Pos2),
+    /// Cambia el ancho de una nota.
+    Resize(u64, f32),
 }
 
 impl MapUi {
@@ -60,7 +99,7 @@ impl MapUi {
     pub fn open_new(&mut self, map_id: u64, root_id: u64, original: &str) {
         self.reset(map_id);
         self.selected = Some(root_id);
-        self.editing = Some(EditState { id: root_id, original: original.into(), is_new: false, focus: true });
+        self.editing = Some(EditState { id: root_id, original: original.into(), is_new: false, focus: true, note: false });
     }
 
     fn reset(&mut self, map_id: u64) {
@@ -68,7 +107,7 @@ impl MapUi {
     }
 
     fn snapshot(&mut self, map: &MindMap) {
-        self.undo.push(map.nodes.clone());
+        self.undo.push(Snap::of(map));
         if self.undo.len() > UNDO_LIMIT {
             self.undo.remove(0);
         }
@@ -132,6 +171,9 @@ fn add_sibling(data: &mut Data, map_id: u64, of: u64) -> Option<u64> {
 /// Termina la edición en curso. Un nodo nuevo vacío se descarta.
 fn commit_edit(st: &mut MapUi, map: &mut MindMap) {
     let Some(ed) = st.editing.take() else { return };
+    if ed.note {
+        return commit_note(st, map, ed);
+    }
     let is_root = map.node(ed.id).is_some_and(|n| n.parent.is_none());
     let Some(node) = map.node_mut(ed.id) else { return };
     let text = node.text.trim().to_string();
@@ -151,13 +193,42 @@ fn commit_edit(st: &mut MapUi, map: &mut MindMap) {
         if let Some(n) = before.iter_mut().find(|n| n.id == ed.id) {
             n.text = ed.original.clone();
         }
-        st.undo.push(before);
+        st.undo.push(Snap { nodes: before, notes: map.notes.clone() });
+        st.redo.clear();
+    }
+}
+
+/// Como `commit_edit`, para notas. Una nota nueva vacía se descarta; vaciar una
+/// existente la deja como estaba (para borrarla está Supr).
+fn commit_note(st: &mut MapUi, map: &mut MindMap, ed: EditState) {
+    let Some(note) = map.note_mut(ed.id) else { return };
+    let text = note.text.trim().to_string();
+    if text.is_empty() {
+        if ed.is_new {
+            map.notes.retain(|n| n.id != ed.id);
+            st.undo.pop(); // la instantánea de su creación ya no sirve
+            st.selected = None;
+        } else {
+            note.text = ed.original;
+        }
+        return;
+    }
+    note.text = text;
+    if !ed.is_new && note.text != ed.original {
+        let mut before = map.notes.clone();
+        if let Some(n) = before.iter_mut().find(|n| n.id == ed.id) {
+            n.text = ed.original.clone();
+        }
+        st.undo.push(Snap { nodes: map.nodes.clone(), notes: before });
         st.redo.clear();
     }
 }
 
 fn cancel_edit(st: &mut MapUi, map: &mut MindMap) {
     let Some(ed) = st.editing.take() else { return };
+    if ed.note {
+        return commit_note(st, map, ed);
+    }
     if ed.is_new && map.node(ed.id).is_some_and(|n| n.parent.is_some()) {
         let parent = map.node(ed.id).and_then(|n| n.parent);
         map.remove_subtree(ed.id);
@@ -180,6 +251,12 @@ struct Laid {
     pad: Vec2,
 }
 
+struct NoteLaid {
+    id: u64,
+    rect: Rect,
+    galley: std::sync::Arc<egui::Galley>,
+}
+
 /// Dibuja la vista. Devuelve `true` si hay cambios que guardar.
 pub fn show(ui: &mut egui::Ui, data: &mut Data, st: &mut MapUi) -> bool {
     let Some(map_id) = data.active_map.filter(|id| data.map(*id).is_some()) else {
@@ -197,6 +274,7 @@ pub fn show(ui: &mut egui::Ui, data: &mut Data, st: &mut MapUi) -> bool {
     {
         let map = data.map(map_id).unwrap();
         let sel_node = st.selected.and_then(|id| map.node(id));
+        let sel_note = st.selected.is_some_and(|id| map.note(id).is_some());
         Frame::new().inner_margin(Margin { left: 24, right: 20, top: 14, bottom: 10 }).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let title = egui::Label::new(RichText::new(map.title()).font(theme::font_bold(24.0))).truncate();
@@ -218,8 +296,9 @@ pub fn show(ui: &mut egui::Ui, data: &mut Data, st: &mut MapUi) -> bool {
                 if ui.add_enabled(has_sel, egui::Button::new("+ Hermano")).on_hover_text("Intro").clicked() {
                     evs.push(Ev::AddSibling(sel));
                 }
-                let can_del = sel_node.is_some_and(|n| n.parent.is_some());
-                if ui.add_enabled(can_del, egui::Button::new("Borrar rama")).on_hover_text("Supr").clicked() {
+                let can_del = sel_node.is_some_and(|n| n.parent.is_some()) || sel_note;
+                let del_label = if sel_note { "Borrar nota" } else { "Borrar rama" };
+                if ui.add_enabled(can_del, egui::Button::new(del_label)).on_hover_text("Supr").clicked() {
                     evs.push(Ev::Delete(sel));
                 }
                 ui.add_enabled_ui(has_sel, |ui| {
@@ -230,6 +309,11 @@ pub fn show(ui: &mut egui::Ui, data: &mut Data, st: &mut MapUi) -> bool {
                         });
                     }
                 });
+                ui.add_space(10.0);
+                let note_btn = ui.button("+ Nota").on_hover_text("Nota suelta para explicar algo (también con doble clic en el fondo)");
+                if note_btn.clicked() {
+                    st.new_note = true;
+                }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("Centrar").on_hover_text("Ajustar el mapa a la ventana").clicked() {
@@ -309,6 +393,27 @@ pub fn show(ui: &mut egui::Ui, data: &mut Data, st: &mut MapUi) -> bool {
     let zoom = map.zoom;
     let origin = canvas.center() + Vec2::from(map.pan);
     let to_screen = |x: f32, y: f32| origin + vec2(x, y) * zoom;
+    let to_world = |p: Pos2| ((p - origin) / zoom).to_pos2();
+
+    if bg.double_clicked() {
+        if let Some(p) = bg.interact_pointer_pos() {
+            let w = to_world(p);
+            evs.push(Ev::AddNote(pos2(w.x - 20.0, w.y - 20.0)));
+        }
+    }
+    if bg.secondary_clicked() {
+        st.menu_pos = bg.interact_pointer_pos().map(to_world);
+    }
+    bg.context_menu(|ui| {
+        if ui.button("Añadir nota aquí").clicked() {
+            if let Some(p) = st.menu_pos {
+                evs.push(Ev::AddNote(p));
+            }
+        }
+        if ui.button("Centrar el mapa").clicked() {
+            st.fit_request = true;
+        }
+    });
 
     // Rejilla de puntos
     let step = 28.0 * zoom;
@@ -377,7 +482,43 @@ pub fn show(ui: &mut egui::Ui, data: &mut Data, st: &mut MapUi) -> bool {
             }
         })
         .collect();
-    let rect_of: HashMap<u64, Rect> = laid.iter().map(|l| (l.id, l.rect)).collect();
+    let note_font = theme::font(NOTE_FONT * zoom);
+    let note_pad = NOTE_PAD * zoom;
+    let notes_laid: Vec<NoteLaid> = map
+        .notes
+        .iter()
+        .map(|n| {
+            let w = n.w * zoom;
+            let shown = if n.text.is_empty() { " ".to_string() } else { n.text.clone() };
+            let galley = painter.layout(shown, note_font.clone(), theme::TEXT, w - note_pad.x * 2.0);
+            let h = (galley.size().y + note_pad.y * 2.0).max(52.0 * zoom);
+            NoteLaid { id: n.id, rect: Rect::from_min_size(to_screen(n.x, n.y), vec2(w, h)), galley }
+        })
+        .collect();
+    let mut rect_of: HashMap<u64, Rect> = laid.iter().map(|l| (l.id, l.rect)).collect();
+    rect_of.extend(notes_laid.iter().map(|n| (n.id, n.rect)));
+
+    // "+ Nota": en el hueco libre más cercano al centro de la vista.
+    if std::mem::take(&mut st.new_note) {
+        let size = vec2(NOTE_WIDTH, 90.0) * zoom;
+        let free = |c: Pos2| {
+            let r = Rect::from_center_size(c, size);
+            canvas.shrink(16.0).contains_rect(r) && rect_of.values().all(|o| !o.expand(18.0).intersects(r))
+        };
+        let step = 30.0;
+        let spot = (0..24)
+            .flat_map(|ring| {
+                let d = ring as f32 * step;
+                (0..(ring * 8).max(1)).map(move |k| {
+                    let a = k as f32 / (ring * 8).max(1) as f32 * std::f32::consts::TAU;
+                    vec2(a.cos(), a.sin()) * d
+                })
+            })
+            .map(|off| canvas.center() + off)
+            .find(|c| free(*c))
+            .unwrap_or(canvas.center());
+        evs.push(Ev::AddNote(to_world(spot - size / 2.0)));
+    }
 
     // Si el nodo a revelar queda fuera, se mueve la vista (se nota en el frame siguiente).
     let mut reveal_shift = Vec2::ZERO;
@@ -412,8 +553,79 @@ pub fn show(ui: &mut egui::Ui, data: &mut Data, st: &mut MapUi) -> bool {
         ));
     }
 
-    // Nodos
     let editing_id = st.editing.as_ref().map(|e| e.id);
+
+    // Notas sueltas (debajo de los nodos)
+    for nl in &notes_laid {
+        let r = nl.rect;
+        let radius = (8.0 * zoom).round().clamp(2.0, 255.0) as u8;
+        let selected = st.selected == Some(nl.id);
+        painter.rect_filled(r.translate(vec2(0.0, 2.0 * zoom)), radius, Color32::from_black_alpha(14));
+        painter.rect(r, radius, theme::PAPER, Stroke::new(1.0, theme::BORDER_STRONG), StrokeKind::Inside);
+        // Franja roja a la izquierda: la misma forma recortada, para que siga las esquinas.
+        let strip = Rect::from_min_max(r.left_top(), pos2(r.left() + 4.0 * zoom.max(0.75), r.bottom()));
+        painter.with_clip_rect(strip).rect_filled(r, radius, theme::RED);
+        if selected {
+            painter.rect_stroke(
+                r.expand(4.0 * zoom.max(0.6)),
+                radius.saturating_add(4),
+                Stroke::new(2.0, theme::RED.gamma_multiply(0.7)),
+                StrokeKind::Outside,
+            );
+        }
+        if editing_id == Some(nl.id) {
+            continue;
+        }
+        painter.galley(r.min + note_pad, nl.galley.clone(), theme::TEXT);
+
+        let resp = ui
+            .interact(r.intersect(canvas), Id::unique(("nota", map_id, nl.id)), Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::Grab);
+        if resp.clicked() || resp.drag_started() {
+            evs.push(Ev::Select(nl.id));
+        }
+        if resp.double_clicked() {
+            evs.push(Ev::Edit(nl.id));
+        }
+        if resp.drag_started_by(PointerButton::Primary) {
+            evs.push(Ev::DragStart);
+        }
+        if resp.dragged_by(PointerButton::Primary) {
+            evs.push(Ev::Drag(nl.id, resp.drag_delta() / zoom));
+        }
+        resp.context_menu(|ui| {
+            evs.push(Ev::Select(nl.id));
+            if ui.button("Editar nota          F2").clicked() {
+                evs.push(Ev::Edit(nl.id));
+            }
+            ui.separator();
+            if ui.button(RichText::new("Borrar nota        Supr").color(theme::RED)).clicked() {
+                evs.push(Ev::Delete(nl.id));
+            }
+        });
+
+        // Asa para cambiar el ancho, en la esquina inferior derecha.
+        let grip = Rect::from_min_size(r.right_bottom() - vec2(16.0, 16.0), vec2(16.0, 16.0));
+        let gr = ui
+            .interact(grip.intersect(canvas), Id::unique(("nota-ancho", map_id, nl.id)), Sense::drag())
+            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+        if gr.drag_started() {
+            evs.push(Ev::Select(nl.id));
+            evs.push(Ev::DragStart);
+        }
+        if gr.dragged() {
+            evs.push(Ev::Resize(nl.id, gr.drag_delta().x / zoom));
+        }
+        if selected || resp.hovered() || gr.hovered() || gr.dragged() {
+            let c = if gr.hovered() || gr.dragged() { theme::RED } else { theme::BORDER_STRONG };
+            let corner = r.right_bottom() - vec2(5.0, 5.0);
+            for d in [5.0, 9.0] {
+                painter.line_segment([corner - vec2(d, 0.0), corner - vec2(0.0, d)], Stroke::new(1.3, c));
+            }
+        }
+    }
+
+    // Nodos
     for l in &laid {
         let shadow = l.rect.translate(vec2(0.0, 2.0 * zoom));
         painter.rect_filled(shadow, l.radius, Color32::from_black_alpha(14));
@@ -483,14 +695,59 @@ pub fn show(ui: &mut egui::Ui, data: &mut Data, st: &mut MapUi) -> bool {
     painter.text(
         canvas.left_bottom() + vec2(16.0, -12.0),
         Align2::LEFT_BOTTOM,
-        "Tab hijo · Intro hermano · F2 editar · Supr borrar · Ctrl+Z deshacer · rueda zoom · arrastra el fondo para moverte",
+        "Tab hijo · Intro hermano · F2 editar · Supr borrar · Ctrl+Z deshacer · doble clic en el fondo: nota · rueda zoom · arrastra el fondo para moverte",
         theme::font(12.0),
         theme::MUTED,
     );
 
     // ---- Edición de texto en el propio nodo
     let tab = std::mem::take(&mut st.tab_pressed);
-    if let Some(ed_id) = editing_id {
+    let editing_note = st.editing.as_ref().is_some_and(|e| e.note);
+    if let Some(ed_id) = editing_id.filter(|_| editing_note) {
+        // Texto largo: Intro hace salto de línea; Esc o Ctrl+Intro terminan.
+        let nl = notes_laid.iter().find(|n| n.id == ed_id);
+        let map = data.map_mut(map_id).unwrap();
+        match (nl, map.note(ed_id).is_some()) {
+            (Some(nl), true) => {
+                let done = ui.input_mut(|i| {
+                    i.consume_key(Modifiers::NONE, Key::Escape) || i.consume_key(Modifiers::COMMAND, Key::Enter)
+                });
+                let te_id = Id::unique(("editar-nota", map_id, ed_id));
+                let inner = nl.rect.shrink2(note_pad);
+                let note = map.note_mut(ed_id).unwrap();
+                let resp = ui.put(
+                    inner,
+                    TextEdit::multiline(&mut note.text)
+                        .id(te_id)
+                        .font(note_font.clone())
+                        .text_color(theme::TEXT)
+                        .hint_text("Escribe tu nota…")
+                        .frame(Frame::NONE)
+                        .margin(Margin::ZERO)
+                        .desired_rows(1)
+                        .desired_width(inner.width()),
+                );
+                let ed = st.editing.as_mut().unwrap();
+                if ed.focus {
+                    ed.focus = false;
+                    resp.request_focus();
+                    // Cursor al final (no se selecciona todo, para no borrar un texto largo sin querer).
+                    if let Some(mut s) = TextEdit::load_state(ui.ctx(), te_id) {
+                        let end = egui::text::CCursor::new(note.text.chars().count());
+                        s.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+                        s.store(ui.ctx(), te_id);
+                    }
+                }
+                if done || resp.lost_focus() {
+                    commit_edit(st, map);
+                    changed = true;
+                } else if resp.changed() {
+                    changed = true;
+                }
+            }
+            _ => st.editing = None,
+        }
+    } else if let Some(ed_id) = editing_id {
         let l = laid.iter().find(|l| l.id == ed_id);
         let map = data.map_mut(map_id).unwrap();
         match (l, map.node(ed_id).is_some()) {
@@ -570,12 +827,22 @@ pub fn show(ui: &mut egui::Ui, data: &mut Data, st: &mut MapUi) -> bool {
                 evs.push(Ev::Select(next));
                 st.reveal = Some(next);
             }
+        } else if let Some(sel) = st.selected.filter(|s| map.note(*s).is_some()) {
+            let key = |k: Key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, k));
+            if key(Key::F2) || key(Key::Enter) {
+                evs.push(Ev::Edit(sel));
+            } else if key(Key::Delete) || key(Key::Backspace) {
+                evs.push(Ev::Delete(sel));
+            } else if key(Key::Escape) {
+                evs.push(Ev::Deselect);
+            }
         } else if tab || ui.input(|i| i.key_pressed(Key::Enter)) {
             evs.push(Ev::Select(map.root().id));
         }
     }
 
-    if bg.clicked() {
+    // El doble clic en el fondo crea una nota: no hay que deseleccionarla en el mismo frame.
+    if bg.clicked() && !bg.double_clicked() {
         evs.push(Ev::Deselect);
     }
 
@@ -643,9 +910,14 @@ fn apply(ev: Ev, st: &mut MapUi, data: &mut Data, map_id: u64) -> bool {
             false
         }
         Ev::Edit(id) => {
-            let Some(n) = data.map(map_id).and_then(|m| m.node(id)) else { return false };
+            let Some(map) = data.map(map_id) else { return false };
+            let (original, note) = match (map.node(id), map.note(id)) {
+                (Some(n), _) => (n.text.clone(), false),
+                (None, Some(n)) => (n.text.clone(), true),
+                (None, None) => return false,
+            };
             st.selected = Some(id);
-            st.editing = Some(EditState { id, original: n.text.clone(), is_new: false, focus: true });
+            st.editing = Some(EditState { id, original, is_new: false, focus: true, note });
             false
         }
         Ev::DragStart => {
@@ -657,6 +929,11 @@ fn apply(ev: Ev, st: &mut MapUi, data: &mut Data, map_id: u64) -> bool {
         }
         Ev::Drag(id, d) => {
             let Some(map) = data.map_mut(map_id) else { return false };
+            if let Some(note) = map.note_mut(id) {
+                note.x += d.x;
+                note.y += d.y;
+                return true;
+            }
             let ids = map.subtree(id);
             for n in map.nodes.iter_mut().filter(|n| ids.contains(&n.id)) {
                 n.x += d.x;
@@ -678,8 +955,15 @@ fn apply(ev: Ev, st: &mut MapUi, data: &mut Data, map_id: u64) -> bool {
             if let Some(id) = new {
                 st.selected = Some(id);
                 st.reveal = Some(id);
-                st.editing = Some(EditState { id, original: String::new(), is_new: true, focus: true });
+                st.editing = Some(EditState { id, original: String::new(), is_new: true, focus: true, note: false });
             }
+            true
+        }
+        Ev::Delete(id) if data.map(map_id).is_some_and(|m| m.note(id).is_some()) => {
+            let map = data.map_mut(map_id).unwrap();
+            st.snapshot(map);
+            map.notes.retain(|n| n.id != id);
+            st.selected = None;
             true
         }
         Ev::Delete(id) => {
@@ -699,22 +983,41 @@ fn apply(ev: Ev, st: &mut MapUi, data: &mut Data, map_id: u64) -> bool {
             }
             true
         }
+        Ev::AddNote(mut p) => {
+            let id = data.new_id();
+            let Some(map) = data.map_mut(map_id) else { return false };
+            // Que no quede exactamente encima de otra (p. ej. al pulsar "+ Nota" varias veces).
+            while map.notes.iter().any(|n| (n.x - p.x).abs() < 12.0 && (n.y - p.y).abs() < 12.0) {
+                p += vec2(24.0, 24.0);
+            }
+            st.snapshot(map);
+            map.notes.push(Note { id, text: String::new(), x: p.x, y: p.y, w: NOTE_WIDTH });
+            st.selected = Some(id);
+            st.reveal = Some(id);
+            st.editing = Some(EditState { id, original: String::new(), is_new: true, focus: true, note: true });
+            true
+        }
+        Ev::Resize(id, dw) => {
+            let Some(note) = data.map_mut(map_id).and_then(|m| m.note_mut(id)) else { return false };
+            note.w = (note.w + dw).clamp(NOTE_MIN_W, NOTE_MAX_W);
+            true
+        }
     }
 }
 
 fn undo(st: &mut MapUi, data: &mut Data, map_id: u64) {
     if let (Some(prev), Some(map)) = (st.undo.pop(), data.map_mut(map_id)) {
-        st.redo.push(std::mem::replace(&mut map.nodes, prev));
+        st.redo.push(prev.swap_into(map));
         st.editing = None;
-        st.selected = st.selected.filter(|s| map.node(*s).is_some());
+        st.selected = st.selected.filter(|s| map.node(*s).is_some() || map.note(*s).is_some());
     }
 }
 
 fn redo(st: &mut MapUi, data: &mut Data, map_id: u64) {
     if let (Some(next), Some(map)) = (st.redo.pop(), data.map_mut(map_id)) {
-        st.undo.push(std::mem::replace(&mut map.nodes, next));
+        st.undo.push(next.swap_into(map));
         st.editing = None;
-        st.selected = st.selected.filter(|s| map.node(*s).is_some());
+        st.selected = st.selected.filter(|s| map.node(*s).is_some() || map.note(*s).is_some());
     }
 }
 
@@ -760,12 +1063,22 @@ fn fit(map: &mut MindMap, canvas: Rect) {
     for n in &map.nodes {
         bb = bb.union(Rect::from_center_size(pos2(n.x, n.y), vec2(est_width(n), 44.0)));
     }
+    for n in &map.notes {
+        bb = bb.union(Rect::from_min_size(pos2(n.x, n.y), vec2(n.w, est_note_height(n))));
+    }
     let margin = 80.0;
     let zoom = ((canvas.width() - margin * 2.0) / bb.width())
         .min((canvas.height() - margin * 2.0) / bb.height())
         .clamp(0.4, 1.0);
     map.zoom = zoom;
     map.pan = (-bb.center().to_vec2() * zoom).into();
+}
+
+/// Alto aproximado de una nota (en coordenadas del mundo), para encajar el mapa.
+fn est_note_height(n: &Note) -> f32 {
+    let per_line = ((n.w - NOTE_PAD.x * 2.0) / 7.5).max(1.0);
+    let lines: f32 = n.text.lines().map(|l| (l.chars().count() as f32 / per_line).ceil().max(1.0)).sum();
+    (lines.max(1.0) * 19.0 + NOTE_PAD.y * 2.0).max(52.0)
 }
 
 fn color_swatches(ui: &mut egui::Ui, n: &Node, evs: &mut Vec<Ev>) {

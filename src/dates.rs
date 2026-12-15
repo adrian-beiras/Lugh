@@ -15,6 +15,34 @@ pub fn today() -> NaiveDate {
     Local::now().date_naive()
 }
 
+/// "diciembre"
+pub fn month_name(d: NaiveDate) -> &'static str {
+    MONTHS[d.month0() as usize]
+}
+
+/// Lunes de la semana de `d`.
+pub fn week_start(d: NaiveDate) -> NaiveDate {
+    d - Duration::days(d.weekday().num_days_from_monday() as i64)
+}
+
+/// Último día del mes de `d`.
+pub fn month_end(d: NaiveDate) -> NaiveDate {
+    add_months(d, 1) - Duration::days(1)
+}
+
+/// "7 – 13 de diciembre", "30 de noviembre – 6 de diciembre" o, entre años,
+/// "29 de diciembre de 2026 – 4 de enero de 2027".
+pub fn range_label(from: NaiveDate, to: NaiveDate) -> String {
+    let m = |d: NaiveDate| MONTHS[d.month0() as usize];
+    if from.year() != to.year() {
+        format!("{} de {} de {} – {} de {} de {}", from.day(), m(from), from.year(), to.day(), m(to), to.year())
+    } else if from.month() != to.month() {
+        format!("{} de {} – {} de {}", from.day(), m(from), to.day(), m(to))
+    } else {
+        format!("{} – {} de {}", from.day(), to.day(), m(to))
+    }
+}
+
 fn month_short(d: NaiveDate) -> &'static str {
     &MONTHS[d.month0() as usize][..3]
 }
@@ -47,7 +75,7 @@ pub fn short_label(d: NaiveDate) -> String {
     }
 }
 
-fn first_of_month(d: NaiveDate) -> NaiveDate {
+pub fn first_of_month(d: NaiveDate) -> NaiveDate {
     d.with_day(1).unwrap()
 }
 
