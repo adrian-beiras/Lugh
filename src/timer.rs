@@ -700,7 +700,13 @@ impl Alarm {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let alive = || flag.load(Ordering::SeqCst) == generation;
-            let notify = || {
+            // En Linux, además, notificación de escritorio: en Hyprland no hay barra de
+            // tareas que parpadee y la ventana puede estar en otro espacio de trabajo.
+            let notify = |title: &str, body: &str, sticky: bool| {
+                #[cfg(target_os = "linux")]
+                crate::linux::notify(title, body, sticky);
+                #[cfg(not(target_os = "linux"))]
+                let _ = (title, body, sticky);
                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
                 ctx.request_repaint();
             };
@@ -709,7 +715,7 @@ impl Alarm {
                     if !sleep_until(end, &alive) {
                         return;
                     }
-                    notify();
+                    notify("¡Tiempo!", "Ha terminado la cuenta atrás.", true);
                     let ring_until = Instant::now() + Duration::from_secs(60);
                     while alive() && Instant::now() < ring_until {
                         sound::play(sound::Tune::Alarm);
@@ -728,8 +734,13 @@ impl Alarm {
                     if !sleep_until(next, &alive) {
                         return;
                     }
-                    notify();
-                    sound::play(if to_break { sound::Tune::Break } else { sound::Tune::Study });
+                    if to_break {
+                        notify("Descanso", &format!("Tienes {} para descansar.", fmt_min(brk.as_secs() as u32 / 60)), false);
+                        sound::play(sound::Tune::Break);
+                    } else {
+                        notify("A estudiar", &format!("Empieza otro bloque de {}.", fmt_min(work.as_secs() as u32 / 60)), false);
+                        sound::play(sound::Tune::Study);
+                    }
                 },
             }
         });
@@ -751,8 +762,8 @@ fn sleep_until(t: Instant, alive: &dyn Fn() -> bool) -> bool {
 }
 
 mod sound {
-    //! Sonidos generados al vuelo (WAV en memoria) y reproducidos con `PlaySoundW`
-    //! de Windows. En Linux (solo desarrollo) no suenan.
+    //! Sonidos generados al vuelo (WAV en memoria). En Windows los reproduce
+    //! `PlaySoundW`; en Linux, el reproductor del sistema (PipeWire, PulseAudio o ALSA).
 
     #[derive(Clone, Copy)]
     pub enum Tune {
@@ -830,11 +841,36 @@ mod sound {
         }
     }
 
+    /// En Linux no hay una API de sonido común, así que se le pasa el WAV a un
+    /// programa: el de PipeWire (lo normal en Arch), PulseAudio o ALSA.
     #[cfg(not(windows))]
     pub fn play(t: Tune) {
-        // Sin audio en Linux: solo se espera lo que duraría.
-        let secs: f32 = notes(t).iter().map(|n| n.1).sum();
-        let _ = wav; // se usa en Windows
-        std::thread::sleep(std::time::Duration::from_secs_f32(secs));
+        use std::process::{Command, Stdio};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::time::{Duration, Instant};
+
+        // Un archivo por reproducción: la cuenta atrás y el pomodoro pueden sonar a la vez.
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, Into::into);
+        let file = dir.join(format!("lugh-{}-{}.wav", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
+
+        let start = Instant::now();
+        let played = std::fs::write(&file, wav(&notes(t))).is_ok()
+            && [("pw-play", None), ("paplay", None), ("aplay", Some("-q"))].iter().any(|(cmd, arg)| {
+                Command::new(cmd)
+                    .args(*arg)
+                    .arg(&file)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            });
+        let _ = std::fs::remove_file(&file);
+        if !played {
+            // Sin sonido se espera lo que habría durado, para no cambiar el ritmo de los avisos.
+            let secs: f32 = notes(t).iter().map(|n| n.1).sum();
+            std::thread::sleep(Duration::from_secs_f32(secs).saturating_sub(start.elapsed()));
+        }
     }
 }

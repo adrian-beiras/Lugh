@@ -2,6 +2,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod dates;
+#[cfg(target_os = "linux")]
+mod linux;
 mod logo;
 mod mindmap;
 mod model;
@@ -41,6 +43,9 @@ struct App {
 }
 
 const SAVE_DELAY: Duration = Duration::from_millis(400);
+/// Ancho mínimo de la ventana. En Windows se respeta siempre; en Hyprland y otros
+/// gestores de mosaico no, y por debajo la barra lateral se queda en iconos.
+const MIN_WIDTH: f32 = 860.0;
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -80,13 +85,17 @@ impl App {
         }
     }
 
-    fn sidebar(&mut self, ui: &mut egui::Ui) -> bool {
+    /// Con `compact` (ventana estrecha) solo se ven los iconos, con el nombre al pasar el ratón.
+    fn sidebar(&mut self, ui: &mut egui::Ui, compact: bool) -> bool {
         let mut changed = false;
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.add_space(10.0);
+            ui.add_space(if compact { 2.0 } else { 10.0 });
             let (r, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
             ui.painter().image(self.logo.id(), r, egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            if compact {
+                return;
+            }
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.label(RichText::new("lugh").font(theme::font_bold(26.0)).color(theme::RED));
@@ -127,10 +136,11 @@ impl App {
                     self.view = View::Maps;
                     changed = true;
                 }
-                let add = egui::Button::new(RichText::new("+  Nuevo mapa").color(theme::MUTED).size(13.5)).frame(false);
+                let label = if compact { "+" } else { "+  Nuevo mapa" };
+                let add = egui::Button::new(RichText::new(label).color(theme::MUTED).size(13.5)).frame(false);
                 ui.horizontal(|ui| {
-                    ui.add_space(34.0);
-                    if ui.add(add).clicked() {
+                    ui.add_space(if compact { 6.0 } else { 34.0 });
+                    if ui.add(add).on_hover_text("Nuevo mapa").clicked() {
                         mindmap::new_map(&mut self.data, &mut self.map_ui);
                         self.view = View::Maps;
                         changed = true;
@@ -152,7 +162,7 @@ impl App {
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.add_space(10.0);
+                ui.add_space(if compact { 14.0 } else { 10.0 });
                 let (text, color) = match (&self.save_error, self.dirty_since) {
                     (Some(_), _) => ("⚠ No se pudo guardar", theme::RED),
                     (None, Some(_)) => ("Guardando…", theme::MUTED),
@@ -162,6 +172,7 @@ impl App {
                     Some(e) => format!("{e}\n{}", model::data_path().display()),
                     None => format!("Datos en {}", model::data_path().display()),
                 };
+                let text = if compact { text.split(' ').next().unwrap_or(text).trim_start_matches("Guardando") } else { text };
                 ui.label(RichText::new(text).size(12.0).color(color)).on_hover_text(tip);
             });
         });
@@ -190,13 +201,25 @@ impl eframe::App for App {
         });
     }
 
+    /// Se llama antes de cada `ui` y también con la ventana oculta (minimizada o en
+    /// otro espacio de trabajo), así que ahí se sigue guardando y contando el tiempo.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.timer_ui.tick();
+        // Guardado con debounce: se escribe cuando pasa un rato sin cambios nuevos.
+        if let Some(t) = self.dirty_since {
+            if t.elapsed() >= SAVE_DELAY {
+                self.save_now();
+            }
+            ctx.request_repaint_after(SAVE_DELAY);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let mut changed = false;
-        // Antes de la barra lateral, para que su contador ya vea el final de la cuenta atrás.
-        self.timer_ui.tick();
+        let compact = ui.available_width() < MIN_WIDTH - 1.0;
 
         Panel::left("navegacion")
-            .exact_size(236.0)
+            .exact_size(if compact { 64.0 } else { 236.0 })
             .resizable(false)
             .frame(
                 Frame::new()
@@ -204,12 +227,13 @@ impl eframe::App for App {
                     .inner_margin(Margin::symmetric(10, 14))
                     .stroke(Stroke::new(1.0, theme::BORDER)),
             )
-            .show(ui, |ui| changed |= self.sidebar(ui));
+            .show(ui, |ui| changed |= self.sidebar(ui, compact));
 
+        let side = if compact { 16 } else { 32 };
         let margin = match self.view {
-            View::Todos => Margin { left: 32, right: 32, top: 24, bottom: 0 },
+            View::Todos => Margin { left: side, right: side, top: 24, bottom: 0 },
             // La página entera hace scroll: la barra va pegada al borde.
-            View::Stats | View::Timer => Margin { left: 32, right: 8, top: 24, bottom: 0 },
+            View::Stats | View::Timer => Margin { left: side, right: 8, top: 24, bottom: 0 },
             View::Maps => Margin::ZERO,
         };
         CentralPanel::default()
@@ -230,14 +254,9 @@ impl eframe::App for App {
         #[cfg(debug_assertions)]
         self.debug.tick(ui.ctx(), &mut self.view);
 
-        // Guardado con debounce: se escribe cuando pasa un rato sin cambios nuevos.
+        // Lo guarda `logic` cuando pase `SAVE_DELAY`.
         if changed && self.dirty_since.is_none() {
             self.dirty_since = Some(Instant::now());
-        }
-        if let Some(t) = self.dirty_since {
-            if t.elapsed() >= SAVE_DELAY {
-                self.save_now();
-            }
             ui.ctx().request_repaint_after(SAVE_DELAY);
         }
     }
@@ -275,6 +294,7 @@ fn nav_item(ui: &mut egui::Ui, icon: NavIcon, label: &str, badge: Option<(String
         p.rect_filled(r, CornerRadius::same(8), theme::HOVER);
     }
     let color = if selected { theme::RED } else { theme::TEXT };
+    let compact = r.width() < 100.0;
     let ic = pos2(r.left() + 22.0, r.center().y);
     let s = Stroke::new(1.6, color);
     match icon {
@@ -308,6 +328,18 @@ fn nav_item(ui: &mut egui::Ui, icon: NavIcon, label: &str, badge: Option<(String
             p.line_segment([c, c + vec2(2.8, 1.6)], s);
         }
     }
+    if compact {
+        // Sin sitio para el nombre ni el contador: un punto avisa y el resto va en el tooltip.
+        let tip = match &badge {
+            Some((text, _)) => format!("{label} · {text}"),
+            None => label.to_string(),
+        };
+        if let Some((_, urgent)) = badge {
+            let c = if urgent { theme::RED } else { theme::BORDER_STRONG };
+            p.circle_filled(pos2(r.right() - 7.0, r.top() + 9.0), 4.0, c);
+        }
+        return resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
+    }
     let font = if selected { theme::font_bold(15.0) } else { theme::font(15.0) };
     p.text(pos2(r.left() + 40.0, r.center().y), Align2::LEFT_CENTER, label, font, color);
     if let Some((text, urgent)) = badge {
@@ -329,6 +361,12 @@ fn sub_item(ui: &mut egui::Ui, title: &str, active: bool) -> egui::Response {
         p.rect_filled(r, CornerRadius::same(7), theme::HOVER);
     }
     let color = if active { theme::RED } else { theme::TEXT };
+    if r.width() < 100.0 {
+        // Barra compacta: las dos primeras letras y el título en el tooltip.
+        let short: String = title.chars().take(2).collect();
+        p.text(r.center(), Align2::CENTER_CENTER, short, theme::font_bold(13.0), color);
+        return resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(title);
+    }
     p.circle_filled(pos2(r.left() + 40.0, r.center().y), 2.5, if active { theme::RED } else { theme::BORDER_STRONG });
     // Recorta títulos largos con "…"
     let font = theme::font(14.0);
@@ -453,13 +491,17 @@ impl DebugShot {
 }
 
 fn main() -> eframe::Result {
+    #[cfg(target_os = "linux")]
+    if let Some(code) = linux::command_line() {
+        std::process::exit(code);
+    }
     // `mut` para poder cambiar abajo qué tarjeta gráfica se pide.
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Lugh")
             .with_app_id("lugh")
             .with_inner_size([1200.0, 780.0])
-            .with_min_inner_size([860.0, 560.0])
+            .with_min_inner_size([MIN_WIDTH, 560.0])
             .with_icon(window_icon()),
         ..Default::default()
     };
@@ -502,6 +544,10 @@ fn main() -> eframe::Result {
     let fallo_antes_de_abrir = !app_abierta.get() && !matches!(resultado, Ok(Ok(())));
     if !fallo_antes_de_abrir {
         return resultado.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+    // El primer error se muestra: si no hay pantalla, el del segundo intento no lo aclara.
+    if let Ok(Err(e)) = &resultado {
+        eprintln!("lugh: no se pudo abrir con OpenGL: {e}");
     }
     options.renderer = eframe::Renderer::Wgpu;
     eframe::run_native("Lugh", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))

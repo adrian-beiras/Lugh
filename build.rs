@@ -2,6 +2,7 @@
 //! `src/logo.rs`) y los datos de versión. Genera un `.ico` y un `.rc` en
 //! `OUT_DIR`, y pasa el `.rc` al enlazador: `zig cc` (vía cargo-zigbuild)
 //! compila los archivos de recursos de Windows por sí mismo.
+//! Al compilar para Linux genera el icono en PNG que instala `src/linux.rs`.
 
 #[path = "src/logo.rs"]
 mod logo;
@@ -11,11 +12,13 @@ use std::path::Path;
 fn main() {
     println!("cargo:rerun-if-changed=src/logo.rs");
     println!("cargo:rerun-if-changed=build.rs");
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
-        return;
-    }
     let out = std::env::var("OUT_DIR").unwrap();
     let out = Path::new(&out);
+    match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("windows") => {}
+        Ok("linux") => return std::fs::write(out.join("lugh.png"), png(256, &logo::rgba(256))).unwrap(),
+        _ => return,
+    }
 
     let ico = out.join("lugh.ico");
     std::fs::write(&ico, ico_file(&[16, 20, 24, 32, 40, 48, 64, 128, 256])).unwrap();

@@ -287,6 +287,31 @@ pub fn show(ui: &mut egui::Ui, data: &mut Data, st: &mut MapUi) -> bool {
                 });
             });
             ui.add_space(2.0);
+            // Zoom, deshacer y rehacer: a la derecha o, si no caben, en una segunda fila.
+            let narrow = ui.available_width() < 740.0;
+            let mut view_controls = |ui: &mut egui::Ui| {
+                if ui.button("Centrar").on_hover_text("Ajustar el mapa a la ventana").clicked() {
+                    st.fit_request = true;
+                }
+                if ui.small_button("+").on_hover_text("Acercar").clicked() {
+                    zoom_to = Some(map.zoom * 1.2);
+                }
+                ui.label(RichText::new(format!("{:.0}%", map.zoom * 100.0)).color(theme::MUTED));
+                if ui.small_button("−").on_hover_text("Alejar").clicked() {
+                    zoom_to = Some(map.zoom / 1.2);
+                }
+                ui.add_space(10.0);
+                ui.add_enabled_ui(!st.redo.is_empty(), |ui| {
+                    if ui.small_button("↷").on_hover_text("Rehacer (Ctrl+Y)").clicked() {
+                        history = Some(false);
+                    }
+                });
+                ui.add_enabled_ui(!st.undo.is_empty(), |ui| {
+                    if ui.small_button("↶").on_hover_text("Deshacer (Ctrl+Z)").clicked() {
+                        history = Some(true);
+                    }
+                });
+            };
             ui.horizontal(|ui| {
                 let has_sel = sel_node.is_some();
                 let sel = st.selected.unwrap_or(0);
@@ -314,31 +339,13 @@ pub fn show(ui: &mut egui::Ui, data: &mut Data, st: &mut MapUi) -> bool {
                 if note_btn.clicked() {
                     st.new_note = true;
                 }
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Centrar").on_hover_text("Ajustar el mapa a la ventana").clicked() {
-                        st.fit_request = true;
-                    }
-                    if ui.small_button("+").on_hover_text("Acercar").clicked() {
-                        zoom_to = Some(map.zoom * 1.2);
-                    }
-                    ui.label(RichText::new(format!("{:.0}%", map.zoom * 100.0)).color(theme::MUTED));
-                    if ui.small_button("−").on_hover_text("Alejar").clicked() {
-                        zoom_to = Some(map.zoom / 1.2);
-                    }
-                    ui.add_space(10.0);
-                    ui.add_enabled_ui(!st.redo.is_empty(), |ui| {
-                        if ui.small_button("↷").on_hover_text("Rehacer (Ctrl+Y)").clicked() {
-                            history = Some(false);
-                        }
-                    });
-                    ui.add_enabled_ui(!st.undo.is_empty(), |ui| {
-                        if ui.small_button("↶").on_hover_text("Deshacer (Ctrl+Z)").clicked() {
-                            history = Some(true);
-                        }
-                    });
-                });
+                if !narrow {
+                    ui.with_layout(Layout::right_to_left(Align::Center), &mut view_controls);
+                }
             });
+            if narrow {
+                ui.horizontal(|ui| ui.with_layout(Layout::right_to_left(Align::Center), &mut view_controls));
+            }
         });
     }
 
@@ -692,10 +699,11 @@ pub fn show(ui: &mut egui::Ui, data: &mut Data, st: &mut MapUi) -> bool {
             theme::MUTED,
         );
     }
+    let hint = "Tab hijo · Intro hermano · F2 editar · Supr borrar · Ctrl+Z deshacer · doble clic en el fondo: nota · rueda zoom · arrastra el fondo para moverte";
     painter.text(
         canvas.left_bottom() + vec2(16.0, -12.0),
         Align2::LEFT_BOTTOM,
-        "Tab hijo · Intro hermano · F2 editar · Supr borrar · Ctrl+Z deshacer · doble clic en el fondo: nota · rueda zoom · arrastra el fondo para moverte",
+        theme::truncate(&painter, hint, theme::font(12.0), canvas.width() - 32.0),
         theme::font(12.0),
         theme::MUTED,
     );

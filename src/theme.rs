@@ -80,27 +80,38 @@ pub fn font_bold(size: f32) -> FontId {
     FontId::new(size, bold())
 }
 
-/// En Windows usa Segoe UI (la fuente del sistema); si no está, las de egui.
+/// Fuentes normal y negrita. En Windows, Segoe UI (la del sistema).
+#[cfg(windows)]
+fn ui_fonts() -> [Option<FontData>; 2] {
+    let dir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
+    let fonts = std::path::Path::new(&dir).join("Fonts");
+    ["segoeui.ttf", "segoeuib.ttf"].map(|name| std::fs::read(fonts.join(name)).ok().map(FontData::from_owned))
+}
+
+/// Fuera de Windows, Open Sans (muy parecida a Segoe UI). Va dentro del ejecutable
+/// para que la app se vea igual tenga el sistema las fuentes que tenga.
+#[cfg(not(windows))]
+fn ui_fonts() -> [Option<FontData>; 2] {
+    [
+        Some(FontData::from_static(include_bytes!("../assets/OpenSans-Regular.ttf"))),
+        Some(FontData::from_static(include_bytes!("../assets/OpenSans-Bold.ttf"))),
+    ]
+}
+
+/// Pone las fuentes de `ui_fonts` por delante de las de egui, que quedan de
+/// reserva para los símbolos que les falten (o si no se pudieron cargar).
 fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-    let try_load = |name: &str| -> Option<Vec<u8>> {
-        let dir = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
-        std::fs::read(std::path::Path::new(&dir).join("Fonts").join(name)).ok()
-    };
-
     let mut bold_chain = fonts.families[&FontFamily::Proportional].clone();
-    if let Some(regular) = try_load("segoeui.ttf") {
-        fonts.font_data.insert("segoe".into(), Arc::new(FontData::from_owned(regular)));
-        fonts
-            .families
-            .get_mut(&FontFamily::Proportional)
-            .unwrap()
-            .insert(0, "segoe".into());
-        bold_chain.insert(0, "segoe".into());
+    let [regular, bold_font] = ui_fonts();
+    if let Some(regular) = regular {
+        fonts.font_data.insert("ui".into(), Arc::new(regular));
+        fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "ui".into());
+        bold_chain.insert(0, "ui".into());
     }
-    if let Some(b) = try_load("segoeuib.ttf") {
-        fonts.font_data.insert("segoe-bold".into(), Arc::new(FontData::from_owned(b)));
-        bold_chain.insert(0, "segoe-bold".into());
+    if let Some(b) = bold_font {
+        fonts.font_data.insert("ui-bold".into(), Arc::new(b));
+        bold_chain.insert(0, "ui-bold".into());
     }
     fonts.families.insert(bold(), bold_chain);
     ctx.set_fonts(fonts);

@@ -182,9 +182,16 @@ fn add_form(ui: &mut egui::Ui, data: &mut Data, st: &mut StatsUi, subjects: &[St
         ui.set_width(ui.available_width());
         ui.label(RichText::new("Nueva sesión de estudio").font(theme::font_bold(16.0)));
         ui.add_space(2.0);
-        ui.horizontal(|ui| {
+        // En ventanas muy estrechas la asignatura va en su propia fila.
+        let narrow = ui.available_width() < 560.0;
+        if narrow {
             subject_input(ui, "sesion", &mut st.subject, subjects);
-            ui.add_space(10.0);
+        }
+        ui.horizontal(|ui| {
+            if !narrow {
+                subject_input(ui, "sesion", &mut st.subject, subjects);
+                ui.add_space(10.0);
+            }
             ui.label(RichText::new("Duración").color(theme::MUTED));
             ui.add(egui::DragValue::new(&mut st.hours).range(0..=16).suffix(" h"));
             ui.add(egui::DragValue::new(&mut st.minutes).range(0..=59).speed(0.5).suffix(" min"));

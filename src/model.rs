@@ -279,12 +279,16 @@ impl MindMap {
 // ---------------------------------------------------------------------------
 // Disco
 
+/// `XDG_DATA_HOME`, si está definida. Vacía o relativa no vale (así lo dice la norma XDG).
+pub fn xdg_data_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
 pub fn data_path() -> PathBuf {
     let base = if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
     } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
+        xdg_data_home()
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
     };
     let dir = if cfg!(windows) { "Lugh" } else { "lugh" };
