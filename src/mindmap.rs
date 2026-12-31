@@ -102,6 +102,25 @@ impl MapUi {
         self.editing = Some(EditState { id: root_id, original: original.into(), is_new: false, focus: true, note: false });
     }
 
+    /// Hay un texto a medio escribir en el mapa.
+    pub fn is_editing(&self) -> bool {
+        self.editing.is_some()
+    }
+
+    /// La sincronización ha cambiado los datos. El historial guarda mapas enteros, así
+    /// que deshacer borraría lo recién llegado: se vacía si el mapa abierto ha cambiado.
+    pub fn synced(&mut self, before: Option<&MindMap>, now: Option<&MindMap>) {
+        let content = |m: Option<&MindMap>| m.and_then(|m| serde_json::to_value((&m.nodes, &m.notes)).ok());
+        if content(before) == content(now) {
+            return;
+        }
+        self.undo.clear();
+        self.redo.clear();
+        let exists = |id: u64| now.is_some_and(|m| m.node(id).is_some() || m.note(id).is_some());
+        self.selected = self.selected.filter(|id| exists(*id));
+        self.editing = self.editing.take().filter(|e| exists(e.id));
+    }
+
     fn reset(&mut self, map_id: u64) {
         *self = MapUi { current: Some(map_id), ..Default::default() };
     }

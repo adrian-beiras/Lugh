@@ -1,6 +1,7 @@
 // En release no se abre la consola de Windows detrás de la ventana.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod account;
 mod dates;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -8,6 +9,7 @@ mod logo;
 mod mindmap;
 mod model;
 mod stats;
+mod sync;
 mod theme;
 mod timer;
 mod todos;
@@ -34,10 +36,13 @@ struct App {
     map_ui: mindmap::MapUi,
     stats_ui: stats::StatsUi,
     timer_ui: timer::TimerUi,
+    account_ui: account::AccountUi,
+    sync: sync::Sync,
     /// Desde cuándo hay cambios sin guardar.
     dirty_since: Option<Instant>,
     save_error: Option<String>,
     logo: egui::TextureHandle,
+    ctx: egui::Context,
     #[cfg(debug_assertions)]
     debug: DebugShot,
 }
@@ -53,14 +58,17 @@ impl App {
         let data = model::load();
         let view = if data.active_map.is_some() && data.todos.is_empty() { View::Maps } else { View::Todos };
         App {
+            sync: sync::Sync::load(&data),
             data,
             view,
             todo_ui: Default::default(),
             map_ui: Default::default(),
             stats_ui: Default::default(),
             timer_ui: Default::default(),
+            account_ui: Default::default(),
             dirty_since: None,
             save_error: None,
+            ctx: cc.egui_ctx.clone(),
             logo: cc.egui_ctx.load_texture(
                 "logo",
                 egui::ColorImage::from_rgba_unmultiplied([128, 128], &logo::rgba(128)),
@@ -76,6 +84,7 @@ impl App {
             Ok(()) => {
                 self.dirty_since = None;
                 self.save_error = None;
+                self.sync.data_saved();
             }
             Err(e) => {
                 // Se reintenta en el siguiente ciclo; los datos siguen en memoria.
@@ -120,8 +129,8 @@ impl App {
         // Lista de mapas, justo debajo de "Mapas mentales": solo se ve dentro de esa pestaña.
         if self.view == View::Maps {
             ui.add_space(4.0);
-            // Deja sitio para las dos pestañas de debajo y el estado del guardado.
-            let below_h = 2.0 * 48.0 + 40.0;
+            // Deja sitio para las dos pestañas de debajo, la cuenta y el estado del guardado.
+            let below_h = 2.0 * 48.0 + 84.0;
             let list_h = (ui.available_height() - below_h).max(60.0);
             egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
                 let mut open = None;
@@ -175,6 +184,9 @@ impl App {
                 let text = if compact { text.split(' ').next().unwrap_or(text).trim_start_matches("Guardando") } else { text };
                 ui.label(RichText::new(text).size(12.0).color(color)).on_hover_text(tip);
             });
+            if account::sidebar_item(ui, &self.sync, compact).clicked() {
+                self.account_ui.open = true;
+            }
         });
         changed
     }
@@ -205,6 +217,13 @@ impl eframe::App for App {
     /// otro espacio de trabajo), así que ahí se sigue guardando y contando el tiempo.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.timer_ui.tick();
+        // No se mezcla nada mientras se escribe en un mapa o se arrastra algo.
+        let hold = (self.view == View::Maps && self.map_ui.is_editing()) || ctx.input(|i| i.pointer.any_down());
+        let before = self.data.active_map.and_then(|id| self.data.map(id)).filter(|_| self.sync.busy()).cloned();
+        if self.sync.tick(ctx, &mut self.data, hold) {
+            self.map_ui.synced(before.as_ref(), self.data.active_map.and_then(|id| self.data.map(id)));
+            self.save_now();
+        }
         // Guardado con debounce: se escribe cuando pasa un rato sin cambios nuevos.
         if let Some(t) = self.dirty_since {
             if t.elapsed() >= SAVE_DELAY {
@@ -251,10 +270,14 @@ impl eframe::App for App {
         if let Some(d) = self.timer_ui.repaint_after(self.view == View::Timer) {
             ui.ctx().request_repaint_after(d);
         }
+        account::show(ui.ctx(), &mut self.account_ui, &mut self.sync);
         #[cfg(debug_assertions)]
         self.debug.tick(ui.ctx(), &mut self.view);
 
         // Lo guarda `logic` cuando pase `SAVE_DELAY`.
+        if changed {
+            self.sync.local_change();
+        }
         if changed && self.dirty_since.is_none() {
             self.dirty_since = Some(Instant::now());
             ui.ctx().request_repaint_after(SAVE_DELAY);
@@ -264,7 +287,10 @@ impl eframe::App for App {
     // Con OpenGL activado en eframe, `on_exit` recibe además su contexto (no lo usamos).
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if self.dirty_since.is_some() || self.save_error.is_some() {
-            let _ = model::save(&self.data);
+            self.save_now();
+        }
+        if self.sync.finish_on_exit(&self.ctx, &mut self.data) {
+            self.save_now();
         }
     }
 

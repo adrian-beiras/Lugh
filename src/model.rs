@@ -18,7 +18,23 @@ pub struct Data {
     pub sessions: Vec<Session>,
     /// Ajustes de la pestaña Temporizador (los relojes en marcha no se guardan).
     pub timer: TimerPrefs,
+    /// Último id repartido.
     next_id: u64,
+    /// Une este archivo con la base de la última sincronización (ver `sync::Base`).
+    pub sync_stamp: u64,
+}
+
+/// Los ids por debajo de este son de versiones antiguas, que contaban 1, 2, 3…
+pub const FIRST_UNIQUE_ID: u64 = 1 << 40;
+
+/// Id que no se repite entre equipos: milisegundos actuales (para que los ids sigan
+/// el orden de creación) y, en los 20 bits bajos, un número al azar.
+pub fn unique_id() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let ms = chrono::Utc::now().timestamp_millis().max(1 << 20) as u64;
+    // Cada `RandomState` lleva claves aleatorias distintas.
+    let random = std::collections::hash_map::RandomState::new().build_hasher().finish();
+    (ms << 20) | (random & 0xF_FFFF)
 }
 
 /// Últimos tiempos usados y tiempos personalizados guardados del temporizador.
@@ -151,23 +167,9 @@ fn note_width() -> f32 {
 }
 
 impl Data {
+    /// Id nuevo: mayor que los anteriores de este equipo y distinto de los de otros.
     pub fn new_id(&mut self) -> u64 {
-        // Por si el archivo se editó a mano: nunca reutilizar un id existente.
-        if self.next_id == 0 {
-            let max_todo = self.todos.iter().map(|t| t.id).chain(self.sessions.iter().map(|s| s.id)).max().unwrap_or(0);
-            let max_node = self
-                .maps
-                .iter()
-                .flat_map(|m| {
-                    std::iter::once(m.id)
-                        .chain(m.nodes.iter().map(|n| n.id))
-                        .chain(m.notes.iter().map(|n| n.id))
-                })
-                .max()
-                .unwrap_or(0);
-            self.next_id = max_todo.max(max_node);
-        }
-        self.next_id += 1;
+        self.next_id = unique_id().max(self.next_id + 1);
         self.next_id
     }
 
